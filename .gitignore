@@ -20,6 +20,12 @@ node_modules/
 RELEASE_KEY.txt
 .release-key-pass
 
+# uploaded signing key material (NEVER commit/push — private key + its encodings)
+keystore.p12
+keystore_base64.txt
+*.p12
+*.pfx
+
 # personal audit log — never commit/push
 bugs.md
 
