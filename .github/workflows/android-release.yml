@@ -1,13 +1,20 @@
 name: android-release
 
-# On any tag push (e.g. 1.0.0):
-#   verify the pre-signed release APK committed at releases/ (signed locally
-#   with the long-lived release keystore), check the source build still
-#   reproduces it, and publish a GitHub release "CalcPro-<tag>" with the APK.
+# On any tag push (e.g. 1.0.1):
+#   build an unsigned APK from the tagged source, sign it in CI with the
+#   long-lived release keystore stored in repository secrets, verify the
+#   signature + pinned certificate, and publish a GitHub release
+#   "CalcPro-<tag>" with the signed APK.
 #
-# The APK is pre-signed locally because this environment does not deliver
-# repository secrets (keystore) to runners. The private key never lives in
-# the repo — only the public, signed artifact does.
+# Repository secrets used (set under Actions > Secrets and variables):
+#   RELEASE_KEYSTORE_B64 / KEYSTORE_BASE64  - base64 of the release keystore
+#   RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD - keystore (store) password
+#   KEY_ALIAS    - key alias in the keystore (default: quadrantcalc)
+#   KEY_PASSWORD - private key password (defaults to the store password)
+#
+# The private key never lives in the repo — it is delivered to the runner
+# only from secrets and is wiped from the workspace after signing. The
+# verified public cert SHA-256 is pinned so a wrong keystore fails the build.
 #
 # F-Droid main (f-droid/fdroiddata) hosts this exact APK via its Binaries:
 # URL, so installs/updates stay conflict-free across both channels.
@@ -47,31 +54,73 @@ jobs:
           "$SDKMGR" --install "platforms;android-37.0" "build-tools;37.0.0"
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-      - name: Verify pre-signed release APK
-        run: |
-          set -eo pipefail
-          APK="releases/QuadrantCalcPro-release.apk"
-          [ -f "$APK" ] || { echo "::error::committed release APK missing at $APK" >&2; exit 1; }
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify -v --print-certs "$APK" | tee verify.txt
-          grep -q "CN=Quadrant Calc Pro" verify.txt \
-            || { echo "::error::release APK is not signed with the Quadrant Calc Pro release key" >&2; exit 1; }
-          echo "Release APK signature OK."
-
-      - name: Reproducibility check (source build matches release APK)
+      - name: Build unsigned APK from tagged source
         run: |
           set -eo pipefail
           export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
           export ANDROID_JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
-          export ANDROID_KS=""            # unsigned build; F-Droid-style
+          export ANDROID_KS=""            # unsigned; we sign from secrets next
           export ANDROID_OUT="$RUNNER_WORKSPACE/unsigned.apk"
           ./android/build.sh
-          python3 android/verify-repro.py "$RUNNER_WORKSPACE/unsigned.apk" "releases/QuadrantCalcPro-release.apk"
+          ls -l "$RUNNER_WORKSPACE/unsigned.apk"
+
+      - name: Sign release APK from repo secret
+        run: |
+          set -eo pipefail
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          KS_BIN="$RUNNER_WORKSPACE/release-ks.bin"
+
+          # Decode the release keystore (RELEASE_* preferred, KEYSTORE_* fallback).
+          KS_B64="${{ secrets.RELEASE_KEYSTORE_B64 }}"
+          [ -z "$KS_B64" ] && KS_B64="${{ secrets.KEYSTORE_BASE64 }}"
+          [ -n "$KS_B64" ] || { echo "::error::no keystore secret set (RELEASE_KEYSTORE_B64 / KEYSTORE_BASE64)" >&2; exit 1; }
+          printf '%s' "$KS_B64" | base64 -d > "$KS_BIN"
+
+          # Detect keystore type from magic bytes (JKS = FEEDFACE, else PKCS#12).
+          MAGIC="$(od -An -tx1 -N4 "$KS_BIN" | tr -d ' \n')"
+          case "$MAGIC" in
+            feed*) KSTYPE="jks" ;;
+            *)    KSTYPE="pkcs12" ;;
+          esac
+
+          # Passwords + alias (RELEASE_*/KEY_* pairs, with safe defaults).
+          STORE_PASS="${{ secrets.RELEASE_KEYSTORE_PASS }}"
+          [ -z "$STORE_PASS" ] && STORE_PASS="${{ secrets.KEYSTORE_PASSWORD }}"
+          [ -n "$STORE_PASS" ] || { echo "::error::no keystore password secret (RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD)" >&2; exit 1; }
+          KEY_PASS="${{ secrets.KEY_PASSWORD }}"
+          [ -n "$KEY_PASS" ] || KEY_PASS="$STORE_PASS"
+          ALIAS="${{ secrets.KEY_ALIAS }}"
+          [ -n "$ALIAS" ] || ALIAS="quadrantcalc"
+
+          "$BT/apksigner" sign --v1-signing-enabled false \
+            --ks "$KS_BIN" --ks-type "$KSTYPE" \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass pass:"$STORE_PASS" --key-pass pass:"$KEY_PASS" \
+            --out "$RUNNER_WORKSPACE/QuadrantCalcPro-release.apk" "$RUNNER_WORKSPACE/unsigned.apk"
+
+          # Wipe the private key from the workspace immediately.
+          rm -f "$KS_BIN"
+          echo "Signed release APK (alias=$ALIAS, type=$KSTYPE, v2+v3 only)."
+
+      - name: Verify signature and pinned certificate
+        run: |
+          set -eo pipefail
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          APK="$RUNNER_WORKSPACE/QuadrantCalcPro-release.apk"
+          VER="$RUNNER_WORKSPACE/verify.txt"
+          "$BT/apksigner" verify -v --print-certs "$APK" > "$VER"
+          grep -q "CN=Quadrant Calc Pro" "$VER" \
+            || { echo "::error::APK not signed with CN=Quadrant Calc Pro" >&2; cat "$VER"; exit 1; }
+          PINSUM="9320b2f4f465d195b48a2770d7156509b9f79f5abf40397dd44f72e357de2275"
+          grep -qi "$PINSUM" "$VER" \
+            || { echo "::error::signing cert SHA-256 does not match the pinned release key ($PINSUM)" >&2; cat "$VER"; exit 1; }
+          echo "Signature OK and cert matches pinned release key."
 
       - name: Upload release APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-build
-          path: releases/QuadrantCalcPro-release.apk
+          path: QuadrantCalcPro-release.apk
 
   release:
     needs: build
