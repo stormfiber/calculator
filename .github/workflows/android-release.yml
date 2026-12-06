@@ -7,10 +7,14 @@ name: android-release
 #   "CalcPro-<tag>" with the signed APK.
 #
 # Repository secrets used (set under Actions > Secrets and variables):
-#   RELEASE_KEYSTORE_B64 / KEYSTORE_BASE64  - base64 of the release keystore
-#   RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD - keystore (store) password
-#   KEY_ALIAS    - key alias in the keystore (default: quadrantcalc)
-#   KEY_PASSWORD - private key password (defaults to the store password)
+#   RELEASE_KEYSTORE_B64 / KEYSTORE_BASE64   - base64 of the release keystore
+#   RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD / KEY_PASSWORD
+#       - candidate passwords. The pipeline doesn't assume which secret holds
+#         the store password vs the key password: it discovers the store
+#         password by loading the keystore, then searches the rest as the
+#         key password.
+#   KEY_ALIAS - key alias hint (the keystore's real aliases are also
+#       discovered automatically, so this is optional).
 #
 # The private key never lives in the repo — it is delivered to the runner
 # only from secrets and is wiped from the workspace after signing. The
@@ -68,29 +72,27 @@ jobs:
         run: |
           set -eo pipefail
           BT="$ANDROID_HOME/build-tools/37.0.0"
-          KS_BIN="$RUNNER_WORKSPACE/release-ks.bin"
+          WS="$RUNNER_WORKSPACE"
+          KS_BIN="$WS/release-ks.bin"
 
-          # Decode the release keystore (RELEASE_* preferred, KEYSTORE_* fallback).
+          # 1) Decode the release keystore (RELEASE_* preferred, KEYSTORE_* fallback).
           KS_B64="${{ secrets.RELEASE_KEYSTORE_B64 }}"
           [ -z "$KS_B64" ] && KS_B64="${{ secrets.KEYSTORE_BASE64 }}"
           [ -n "$KS_B64" ] || { echo "::error::no keystore secret set (RELEASE_KEYSTORE_B64 / KEYSTORE_BASE64)" >&2; exit 1; }
           printf '%s' "$KS_B64" | base64 -d > "$KS_BIN"
 
-          # Store password (RELEASE_* preferred, KEYSTORE_* fallback).
-          STORE_PASS="${{ secrets.RELEASE_KEYSTORE_PASS }}"
-          [ -z "$STORE_PASS" ] && STORE_PASS="${{ secrets.KEYSTORE_PASSWORD }}"
-          [ -n "$STORE_PASS" ] || { echo "::error::no keystore password secret set (RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD)" >&2; exit 1; }
-          printf '%s' "$STORE_PASS" > "$RUNNER_WORKSPACE/kspw"
-          # Key password: prefer the dedicated secret, else reuse the store password.
-          KEY_PASS="${{ secrets.KEY_PASSWORD }}"
-          [ -n "$KEY_PASS" ] || KEY_PASS="$STORE_PASS"
-          printf '%s' "$KEY_PASS" > "$RUNNER_WORKSPACE/keypw"
-          ALIAS_HINT="${{ secrets.KEY_ALIAS }}"
+          # 2) Collect every candidate password (dedup, non-empty, newline-separated).
+          PASSES="$(printf '%s\n%s\n%s\n' \
+                "${{ secrets.RELEASE_KEYSTORE_PASS }}" \
+                "${{ secrets.KEYSTORE_PASSWORD }}" \
+                "${{ secrets.KEY_PASSWORD }}" \
+            | awk 'NF' | awk '!seen[$0]++')"
+          [ -n "$PASSES" ] || { echo "::error::no password secret set (RELEASE_KEYSTORE_PASS / KEYSTORE_PASSWORD / KEY_PASSWORD)" >&2; exit 1; }
+          echo "Discovered $(printf '%s\n' "$PASSES" | grep -c .) distinct candidate password(s)."
 
-          # Enumerate the keystore's private-key aliases with a tiny Java helper
-          # (JDK is on the runner). Tries both keystore types and uses the one
-          # that loads with the store password.
-          cat > "$RUNNER_WORKSPACE/ListAliases.java" <<'JAVA'
+          # 3) Enumerate the keystore's private-key aliases and find which candidate
+          #    password loads it (as pkcs12 or jks).
+          cat > "$WS/ListAliases.java" <<'JAVA'
           import java.io.FileInputStream;
           import java.security.KeyStore;
           import java.util.Enumeration;
@@ -109,44 +111,49 @@ jobs:
             }
           }
           JAVA
-          javac "$RUNNER_WORKSPACE/ListAliases.java" -d "$RUNNER_WORKSPACE"
-          KSTYPE=""
-          ALIASES=""
-          for t in pkcs12 jks; do
-            OUT="$(java -cp "$RUNNER_WORKSPACE" ListAliases "$t" "$KS_BIN" "$RUNNER_WORKSPACE/kspw" 2>/dev/null || true)"
-            if echo "$OUT" | grep -q LOADED_OK; then KSTYPE="$t"; ALIASES="$(echo "$OUT" | grep '^KEYALIAS ' | awk '{print $2}')"; break; fi
-          done
-          [ -n "$KSTYPE" ] || { echo "::error::could not load keystore with the given password (tried pkcs12 + jks)" >&2; exit 1; }
-          echo "Keystore type: $KSTYPE; key entries: [$(echo "$ALIASES" | tr '\n' ' ')]"
-          [ -n "$ALIASES" ] || { echo "::error::no private-key entry in keystore" >&2; exit 1; }
+          javac "$WS/ListAliases.java" -d "$WS"
 
-          # Candidate aliases: the KEY_ALIAS hint first (if valid), then the rest.
-          CANDIDATES=""
-          [ -n "$ALIAS_HINT" ] && CANDIDATES="$ALIAS_HINT"
-          for al in $ALIASES; do
-            case " $CANDIDATES " in *" $al "*) ;; *) CANDIDATES="$CANDIDATES $al";; esac
-          done
-
-          # Try alias x key-password combinations until one signs cleanly.
-          SIGNED=0
-          for al in $CANDIDATES; do
-            for kp_file in "$RUNNER_WORKSPACE/keypw" "$RUNNER_WORKSPACE/kspw"; do
-              KP="$(cat "$kp_file")"
-              if "$BT/apksigner" sign --v1-signing-enabled false \
-                  --ks "$KS_BIN" --ks-type "$KSTYPE" --ks-key-alias "$al" \
-                  --ks-pass file:"$RUNNER_WORKSPACE/kspw" --key-pass file:"$kp_file" \
-                  --out "$RUNNER_WORKSPACE/QuadrantCalcPro-release.apk" "$RUNNER_WORKSPACE/unsigned.apk" 2>"$RUNNER_WORKSPACE/signerr"; then
-                echo "Signed with alias=$al (key-pass source: $(basename "$kp_file"))."
-                SIGNED=1; break 2
-              else
-                echo "attempt alias=$al ($(basename "$kp_file")) failed: $(head -1 "$RUNNER_WORKSPACE/signerr" 2>/dev/null || true)"
+          KSTYPE=""; STORE_PW=""; ALIASES=""
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            printf '%s' "$p" > "$WS/pwfile"
+            for t in pkcs12 jks; do
+              OUT="$(java -cp "$WS" ListAliases "$t" "$KS_BIN" "$WS/pwfile" 2>/dev/null || true)"
+              if echo "$OUT" | grep -q LOADED_OK; then
+                KSTYPE="$t"; STORE_PW="$p"; ALIASES="$(echo "$OUT" | grep '^KEYALIAS ' | awk '{print $2}')"
+                break 2
               fi
             done
-          done
-          [ "$SIGNED" = 1 ] || { echo "::error::all signing attempts failed (alias/keystore/key-password mismatch)" >&2; cat "$RUNNER_WORKSPACE/signerr" 2>/dev/null || true; exit 1; }
+          done <<< "$PASSES"
+          [ -n "$STORE_PW" ] || { echo "::error::no candidate password loads the keystore (tried pkcs12 + jks)" >&2; exit 1; }
+          [ -n "$ALIASES" ] || { echo "::error::keystore loaded but has no private-key entry" >&2; exit 1; }
+          echo "Loaded keystore as $KSTYPE; key entries: [$(echo "$ALIASES" | tr '\n' ' ')]"
 
-          # Wipe the private key + passwords from the workspace immediately.
-          rm -f "$KS_BIN" "$RUNNER_WORKSPACE/kspw" "$RUNNER_WORKSPACE/keypw"
+          # 4) Candidate aliases: KEY_ALIAS hint first, then the discovered ones (dedup).
+          ALIAS_HINT="${{ secrets.KEY_ALIAS }}"
+          CANDIDATES="$( { [ -n "$ALIAS_HINT" ] && printf '%s\n' "$ALIAS_HINT"; printf '%s\n' "$ALIASES"; } | awk 'NF' | awk '!seen[$0]++' )"
+
+          # 5) Grid-sign: for each alias, for each candidate key-password, try.
+          SIGNED=0
+          while IFS= read -r al; do
+            [ -n "$al" ] || continue
+            while IFS= read -r kp; do
+              [ -n "$kp" ] || continue
+              if "$BT/apksigner" sign --v1-signing-enabled false \
+                  --ks "$KS_BIN" --ks-type "$KSTYPE" --ks-key-alias "$al" \
+                  --ks-pass pass:"$STORE_PW" --key-pass pass:"$kp" \
+                  --out "$WS/QuadrantCalcPro-release.apk" "$WS/unsigned.apk" 2>"$WS/signerr"; then
+                echo "Signed with alias=$al."
+                SIGNED=1; break 2
+              else
+                echo "attempt alias=$al failed: $(head -1 "$WS/signerr" 2>/dev/null || true)"
+              fi
+            done <<< "$PASSES"
+          done <<< "$CANDIDATES"
+          [ "$SIGNED" = 1 ] || { echo "::error::no (alias x key-password) combination signed the APK" >&2; cat "$WS/signerr" 2>/dev/null || true; exit 1; }
+
+          # 6) Wipe the private key + helper + password material from the workspace.
+          rm -f "$KS_BIN" "$WS/pwfile" "$WS/ListAliases.java" "$WS/ListAliases.class"
           echo "Signed release APK (v2+v3 only)."
 
       - name: Verify signature and pinned certificate
