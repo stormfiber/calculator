@@ -203,6 +203,13 @@
   // Update Display Elements
   function updateDisplay() {
     exprEl.textContent = formatExpressionDisplay(expression);
+    // Keep the newest part of a long expression visible on narrow screens.
+    // The line is right-aligned and scrolls without a visible scrollbar, so
+    // pin it to the tail after every update — otherwise the values the user
+    // just typed get clipped out of view and the calculator looks like it
+    // stopped accepting input.
+    const exprScroll = exprEl.parentElement;
+    if (exprScroll) exprScroll.scrollLeft = exprScroll.scrollWidth;
     resultEl.textContent = formatNumberDisplay(result);
 
     // Scale long results to the available display width while keeping them legible.
@@ -211,10 +218,15 @@
     const fittedSize = availableWidth / (len * 0.61);
     resultEl.style.fontSize = `${Math.max(20, Math.min(42, fittedSize))}px`;
 
-    // Live preview
+    // Live preview: show the running total of everything entered so far.
+    // While typing a chain the expression ends in an operator ("56 + 56 +"),
+    // which cannot be evaluated as-is — strip the trailing operator so the
+    // preview reflects every value entered instead of staying empty.
     if (expression && !isResultEvaluated) {
+      let previewExpr = expression;
+      if (isOperator(previewExpr.slice(-1))) previewExpr = previewExpr.slice(0, -1);
       try {
-        const preview = evaluateExpression(expression);
+        const preview = evaluateExpression(previewExpr);
         if (preview !== null && !isNaN(preview) && preview.toString() !== result) {
           previewEl.textContent = '= ' + formatNumberDisplay(preview.toString());
         } else {
@@ -417,7 +429,12 @@
 
   function handleBackspace() {
     if (isResultEvaluated) {
-      expression = '';
+      // After "=" the completed expression is kept on screen; trim one
+      // character so the user can correct it instead of losing the whole
+      // chain. The result display goes back to 0 and input continues in
+      // the remaining expression.
+      expression = expression.slice(0, -1);
+      result = '0';
       isResultEvaluated = false;
       return;
     }
@@ -601,7 +618,10 @@
         pushHistory(fullExpr, cleanRes);
         grandTotal += evalRes;
         result = cleanRes;
-        expression = '';
+        // Keep the completed expression visible above the result so the user
+        // can verify every value was included. It is replaced when the next
+        // number (handleNumber) or operator (handleOperator) is entered.
+        expression = fullExpr;
         isResultEvaluated = true;
       }
     } catch (_) {

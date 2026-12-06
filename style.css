@@ -607,6 +607,12 @@ body.m3-body {
   font-size: 12px;
 }
 
+/* No content (no running total / after "=") — hide the pill instead of
+   leaving an empty colored blob in the display panel. */
+.m3-preview-text:empty {
+  display: none;
+}
+
 /* Quick Toolbar (Memory / Pro Tools) */
 .m3-quick-toolbar {
   display: flex;
