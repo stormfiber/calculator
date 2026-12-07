@@ -64,16 +64,17 @@ jobs:
           export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
           export ANDROID_JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
           export ANDROID_KS=""            # unsigned; we sign from secrets next
-          export ANDROID_OUT="$RUNNER_WORKSPACE/unsigned.apk"
+          export ANDROID_OUT="$GITHUB_WORKSPACE/unsigned.apk"
           ./android/build.sh
-          ls -l "$RUNNER_WORKSPACE/unsigned.apk"
+          ls -l "$GITHUB_WORKSPACE/unsigned.apk"
 
       - name: Sign release APK from repo secret
         run: |
           set -eo pipefail
           BT="$ANDROID_HOME/build-tools/37.0.0"
-          WS="$RUNNER_WORKSPACE"
-          KS_BIN="$WS/release-ks.bin"
+          WS="$GITHUB_WORKSPACE"    # repo checkout: unsigned input + signed output live here
+          TMP="$RUNNER_WORKSPACE"   # runner root: keystore + helpers live here (wiped later)
+          KS_BIN="$TMP/release-ks.bin"
 
           # 1) Decode the release keystore (RELEASE_* preferred, KEYSTORE_* fallback).
           KS_B64="${{ secrets.RELEASE_KEYSTORE_B64 }}"
@@ -92,7 +93,7 @@ jobs:
 
           # 3) Enumerate the keystore's private-key aliases and find which candidate
           #    password loads it (as pkcs12 or jks).
-          cat > "$WS/ListAliases.java" <<'JAVA'
+          cat > "$TMP/ListAliases.java" <<'JAVA'
           import java.io.FileInputStream;
           import java.security.KeyStore;
           import java.util.Enumeration;
@@ -111,14 +112,14 @@ jobs:
             }
           }
           JAVA
-          javac "$WS/ListAliases.java" -d "$WS"
+          javac "$TMP/ListAliases.java" -d "$TMP"
 
           KSTYPE=""; STORE_PW=""; ALIASES=""
           while IFS= read -r p; do
             [ -n "$p" ] || continue
-            printf '%s' "$p" > "$WS/pwfile"
+            printf '%s' "$p" > "$TMP/pwfile"
             for t in pkcs12 jks; do
-              OUT="$(java -cp "$WS" ListAliases "$t" "$KS_BIN" "$WS/pwfile" 2>/dev/null || true)"
+              OUT="$(java -cp "$TMP" ListAliases "$t" "$KS_BIN" "$TMP/pwfile" 2>/dev/null || true)"
               if echo "$OUT" | grep -q LOADED_OK; then
                 KSTYPE="$t"; STORE_PW="$p"; ALIASES="$(echo "$OUT" | grep '^KEYALIAS ' | awk '{print $2}')"
                 break 2
@@ -142,25 +143,25 @@ jobs:
               if "$BT/apksigner" sign --v1-signing-enabled false \
                   --ks "$KS_BIN" --ks-type "$KSTYPE" --ks-key-alias "$al" \
                   --ks-pass pass:"$STORE_PW" --key-pass pass:"$kp" \
-                  --out "$WS/QuadrantCalcPro-release.apk" "$WS/unsigned.apk" 2>"$WS/signerr"; then
-                echo "Signed with alias=$al."
-                SIGNED=1; break 2
-              else
-                echo "attempt alias=$al failed: $(head -1 "$WS/signerr" 2>/dev/null || true)"
-              fi
-            done <<< "$PASSES"
-          done <<< "$CANDIDATES"
-          [ "$SIGNED" = 1 ] || { echo "::error::no (alias x key-password) combination signed the APK" >&2; cat "$WS/signerr" 2>/dev/null || true; exit 1; }
+                   --out "$WS/QuadrantCalcPro-release.apk" "$WS/unsigned.apk" 2>"$TMP/signerr"; then
+                 echo "Signed with alias=$al."
+                 SIGNED=1; break 2
+               else
+                 echo "attempt alias=$al failed: $(head -1 "$TMP/signerr" 2>/dev/null || true)"
+               fi
+             done <<< "$PASSES"
+           done <<< "$CANDIDATES"
+           [ "$SIGNED" = 1 ] || { echo "::error::no (alias x key-password) combination signed the APK" >&2; cat "$TMP/signerr" 2>/dev/null || true; exit 1; }
 
           # 6) Wipe the private key + helper + password material from the workspace.
-          rm -f "$KS_BIN" "$WS/pwfile" "$WS/ListAliases.java" "$WS/ListAliases.class"
+          rm -f "$KS_BIN" "$TMP/pwfile" "$TMP/ListAliases.java" "$TMP/ListAliases.class"
           echo "Signed release APK (v2+v3 only)."
 
       - name: Verify signature and pinned certificate
         run: |
           set -eo pipefail
           BT="$ANDROID_HOME/build-tools/37.0.0"
-          APK="$RUNNER_WORKSPACE/QuadrantCalcPro-release.apk"
+          APK="$GITHUB_WORKSPACE/QuadrantCalcPro-release.apk"
           VER="$RUNNER_WORKSPACE/verify.txt"
           "$BT/apksigner" verify -v --print-certs "$APK" > "$VER"
           grep -q "CN=Quadrant Calc Pro" "$VER" \
