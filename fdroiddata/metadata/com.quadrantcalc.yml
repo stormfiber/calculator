@@ -21,6 +21,21 @@ Binaries:
   https://github.com/stormfiber/calculator/releases/download/%v/QuadrantCalcPro-release.apk
 
 Builds:
+  - versionName: 1.0.1
+    versionCode: 10001
+    commit: db94a2018c6d6a3c46d05a4f3d29229337f99d15
+    output: out/QuadrantCalcPro-release.apk
+    build:
+      - rm -rf out && mkdir -p out
+      - SM=$(for c in /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager /opt/android-sdk/cmdline-tools/bin/sdkmanager
+        $(command -v sdkmanager 2>/dev/null); do [ -x "$c" ] && echo "$c" && break;
+        done || true)
+      - echo "sdkmanager=$SM"; if [ -n "$SM" ]; then yes | $SM "build-tools;37.0.0"
+        "platforms;android-37.0" || true; fi
+      - ls /opt/android-sdk/build-tools /opt/android-sdk/platforms 2>/dev/null ||
+        true
+      - ANDROID_KS= ANDROID_OUT="$(pwd)/out/QuadrantCalcPro-release.apk" ANDROID_BUILD_TOOLS=/opt/android-sdk/build-tools/37.0.0
+        ANDROID_JAR=/opt/android-sdk/platforms/android-37.0/android.jar ./android/build.sh
   - versionName: 1.0.0
     versionCode: 10000
     commit: 0daa329b93c93b62a24b03fa8de3c579a7d5f718
@@ -49,5 +64,5 @@ MaintainerNotes: |-
 
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
-CurrentVersion: 1.0.0
-CurrentVersionCode: 10000
+CurrentVersion: 1.0.1
+CurrentVersionCode: 10001
