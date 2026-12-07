@@ -104,8 +104,13 @@ does **not** catch layout regressions; use the simulation above for that.
   1.0.1, 1.1, … over the next ~3 months), then open a fresh MR with:
   template-compliant description (fdroiddata Default template), `Closes rfp#…`
   footer, full-hash `commit:` field (done — branch metadata now uses
-  `0daa329b…`, not the tag), and all 9 CI jobs green. The branch
-  `com.quadrantcalc` on the fork is kept resubmission-ready.
+   `0daa329b…`, not the tag), and all 9 CI jobs green. The branch
+   `com.quadrantcalc` on the fork is kept resubmission-ready.
+- **Status (2026-12-07): 1.0.1 released on GitHub (CI-signed from repo
+   secrets).** The 1.0.1 metadata (new `Builds` entry + `CurrentVersion`/
+   `CurrentVersionCode`) is committed to `main`. **PENDING (later step):**
+   push that metadata update to the `qasimali9263/fdroiddata` branch to run
+   F-Droid CI — deferred until the resubmission timing is decided.
 - YAML traps in F-Droid metadata:
   - a plain-scalar `build:` command containing `: ` (colon+space) is parsed as a
     mapping and mangles the command — keep `: ` and ` #` out of build lines
