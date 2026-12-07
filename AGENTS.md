@@ -9,15 +9,19 @@ Vanilla-JS calculator web app (`index.html`, `calc.js`, `style.css`, `calculator
 
 ## Release model (one signed APK, two channels)
 - A single release-key-signed APK is published on **both** channels:
-  - GitHub: release asset `QuadrantCalcPro-release.apk` on tag-based releases
-    (committed to `releases/`, attached by the `android-release` workflow)
+  - GitHub: release asset `QuadrantCalcPro-release.apk` on tag-based releases —
+    the `android-release` workflow builds the unsigned APK from the tagged
+    source and signs it in CI from the release keystore stored in **repo
+    secrets** (see "CI (GitHub)"), then attaches it to the release
   - F-Droid main: metadata `Binaries:` downloads that exact asset
     (URL uses `%v` == tag == versionName)
 - F-Droid does **not** produce its own differently-signed APK — it hosts ours.
   No version/signature drift by construction.
-- Updates flow via new tags (`1.0.1`, …): GitHub release + fdroiddata metadata bump
-  (new `Builds` entry + `CurrentVersion`/`CurrentVersionCode`). F-Droid's
-  `checkupdates` follows git tags.
+- Updates flow via new tags (`1.0.1`, …): GitHub release (CI-signed) + fdroiddata
+  metadata bump (new `Builds` entry + `CurrentVersion`/`CurrentVersionCode`).
+  F-Droid's `checkupdates` follows git tags.
+- `releases/QuadrantCalcPro-release.apk` (committed) is now a snapshot of the
+  last signed build only — CI no longer verifies against it.
 - `AllowedAPKSigningKeys` = SHA-256 of the release certificate
   (`9320b2f4f465d195b48a2770d7156509b9f79f5abf40397dd44f72e357de2275`).
   Never rotate the release key without updating that value.
@@ -67,9 +71,15 @@ does **not** catch layout regressions; use the simulation above for that.
   sync.
 
 ## Release key (backup off-machine!)
-- `android/release.keystore` (RSA-4096, alias `quadrantcalc`, CN=Quadrant Calc Pro),
-  gitignored; password in `android/.release-key-pass` (gitignored);
-  docs in `android/RELEASE_KEY.txt`.
+- The release key (RSA-4096, alias `quadrantcalc`, CN=Quadrant Calc Pro)
+  lives in two places:
+  - **GitHub repo secrets** (used by CI to sign): keystore base64 in
+    `RELEASE_KEYSTORE_B64` (or `KEYSTORE_BASE64`), passwords in
+    `RELEASE_KEYSTORE_PASS` / `KEYSTORE_PASSWORD` / `KEY_PASSWORD`, optional
+    alias hint in `KEY_ALIAS`. The pipeline discovers type/alias/passwords,
+    so exact secret roles don't have to match.
+  - Local files for off-machine backup: `android/release.keystore` +
+    `android/.release-key-pass` (both gitignored; docs in `android/RELEASE_KEY.txt`).
 - Sign with `apksigner sign --v1-signing-enabled false` (v2+v3 only — v1 JAR
   signing adds META-INF entries that break entry-identical comparison).
 
@@ -108,24 +118,30 @@ does **not** catch layout regressions; use the simulation above for that.
   changing `android/build.sh`, move the tag to the new commit
   (we moved `1.0.0` → `0daa329` in 2026-10-29).
 
-## Release procedure (future versions, e.g. 1.0.1)
+## Release procedure (future versions, e.g. 1.0.1 → 1.0.2)
+Signing happens **in CI from repo secrets** — no local keystore needed.
 1. Bump `versionCode`/`versionName` in `android/src/main/AndroidManifest.xml`.
-2. Build + sign locally:
-   `ANDROID_KS=android/release.keystore ANDROID_KS_ALIAS=quadrantcalc ANDROID_KS_PASS="$(cat android/.release-key-pass)" ANDROID_OUT=releases/QuadrantCalcPro-release.apk ./android/build.sh`
-3. Update `fdroiddata/metadata/com.quadrantcalc.yml`: new `Builds` entry
-   (versionName/versionCode/commit = **full SHA**, never a tag) +
-   `CurrentVersion`/`CurrentVersionCode`, keeping canonical formatting.
-4. Commit APK + metadata to `main`; `git tag <ver>` and push tag → the
-   `android-release` workflow verifies, reproducibility-checks, and attaches
-   the asset to the GitHub release.
+2. Commit + push to `main`.
+3. `git tag <ver>` and push the tag → the `android-release` workflow builds the
+   unsigned APK from the tagged source, signs it with the release keystore
+   from the repo secrets, verifies the signature + pinned cert SHA-256, and
+   attaches `QuadrantCalcPro-release.apk` to the GitHub release.
+4. Update `fdroiddata/metadata/com.quadrantcalc.yml`: new `Builds` entry
+   (versionName/versionCode/commit = **full SHA of the tag's source commit**,
+   never a tag) + `CurrentVersion`/`CurrentVersionCode`, keeping canonical
+   formatting. Commit to `main`.
 5. Push the metadata update to the `qasimali9263/fdroiddata` branch → F-Droid
    CI.
 
 ## CI (GitHub)
-- `.github/workflows/android-release.yml` (on tag): verify committed release APK
-  (cert + CN), entry-hash reproducibility of a fresh unsigned source build,
-  attach asset to the release. No secrets are delivered to runners — the APK is
-  pre-signed locally and committed.
+- `.github/workflows/android-release.yml` (on tag): build the unsigned source
+  APK, decode the release keystore from repo secrets and sign it (v2+v3). The
+  pipeline discovers the keystore type (jks/pkcs12), its private-key aliases,
+  and the working store/key password by searching the password secrets, then
+  signs. It verifies `CN=Quadrant Calc Pro` **and** that the cert SHA-256
+  matches the pinned `9320b2f4…` before attaching the asset to the release.
+  Secrets used: `RELEASE_KEYSTORE_B64`/`KEYSTORE_BASE64`,
+  `RELEASE_KEYSTORE_PASS`/`KEYSTORE_PASSWORD`/`KEY_PASSWORD`, `KEY_ALIAS`.
 - `.github/workflows/pages-deploy.yml`: static site → Pages.
 
 ## Security notes
